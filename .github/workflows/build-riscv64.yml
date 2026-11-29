@@ -12,6 +12,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish:
+        description: 'Publish the release (untick to build and upload artifacts only; the existing release is left alone)'
+        required: false
+        type: boolean
+        default: true
   schedule:
     - cron: '0 2 * * 0'
 
@@ -48,11 +53,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.tag.outputs.tag }}
           FORCE: ${{ inputs.force }}
+          # Empty on schedule runs, which always publish.
+          PUBLISH: ${{ inputs.publish }}
         run: |
           # Upstream tags are vX.Y.Z; the release job names releases riscv64-vX.Y.Z.
           REL="riscv64-$TAG"
           if [ "$FORCE" = "true" ]; then
             echo "force=true: rebuilding $REL"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A build-only run never touches the release, so it builds even
+          # when the release exists.
+          if [ "$PUBLISH" = "false" ]; then
+            echo "publish=false: building $REL without publishing"
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -166,7 +180,9 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-24.04-riscv
-    if: success()
+    # Not `inputs.publish != false`: on schedule runs inputs.publish is null,
+    # and null == false in Actions expressions, so that would never publish.
+    if: success() && (github.event_name != 'workflow_dispatch' || inputs.publish)
     permissions:
       contents: write
     env:
