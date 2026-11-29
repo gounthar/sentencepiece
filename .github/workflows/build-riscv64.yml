@@ -54,12 +54,20 @@ jobs:
           if [ "$FORCE" = "true" ]; then
             echo "force=true: rebuilding $REL"
             echo "skip=false" >> "$GITHUB_OUTPUT"
-          elif gh release view "$REL" >/dev/null 2>&1; then
+            exit 0
+          fi
+          # Only a confirmed 404 means "absent"; any other lookup failure
+          # (network, rate limit, auth) fails the job instead of starting a
+          # multi-hour build by mistake.
+          if ERR=$(gh api "repos/$GH_REPO/releases/tags/$REL" --silent 2>&1); then
             echo "::notice::$REL already exists; skipping build (dispatch with force to rebuild)"
             echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
+          elif printf '%s' "$ERR" | grep -q 'HTTP 404'; then
             echo "$REL not found: building"
             echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::could not check for release $REL: $ERR"
+            exit 1
           fi
 
   build:
