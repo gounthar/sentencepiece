@@ -7,25 +7,31 @@ on:
         description: 'Upstream release tag to build from'
         required: false
         type: string
+      force:
+        description: 'Rebuild and re-publish even if the riscv64 release already exists'
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: 'Publish the release (untick to build and upload artifacts only; the existing release is left alone)'
+        required: false
+        type: boolean
+        default: true
   schedule:
     - cron: '0 2 * * 0'
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04-riscv
-    timeout-minutes: 180
-    # Runs upstream build code: no write access, no persisted token.
+  # Cheap x86 job: resolve the upstream tag and skip the multi-hour riscv64
+  # build when its release already exists. The release job deletes and
+  # recreates the release, so an unchanged tag would otherwise be re-published
+  # every week.
+  check:
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
-      sha: ${{ steps.src.outputs.sha }}
-    env:
-      # abseil >= 20260526.0 static_asserts std::atomic<uint8_t-enum> is lock free.
-      # GCC 13 (Ubuntu 24.04 default) does not inline sub-word atomics on riscv64,
-      # so the assert fails; GCC 14 does.
-      CC: gcc-14
-      CXX: g++-14
+      skip: ${{ steps.exists.outputs.skip }}
     steps:
       - name: Resolve upstream tag
         id: tag
@@ -40,19 +46,75 @@ jobs:
           echo "Building google/sentencepiece at $TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Check for existing release
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+          # Empty on schedule runs, which always publish.
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          # Upstream tags are vX.Y.Z; the release job names releases riscv64-vX.Y.Z.
+          REL="riscv64-$TAG"
+          if [ "$FORCE" = "true" ]; then
+            echo "force=true: rebuilding $REL"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A build-only run never touches the release, so it builds even
+          # when the release exists.
+          if [ "$PUBLISH" = "false" ]; then
+            echo "publish=false: building $REL without publishing"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Only a confirmed 404 means "absent"; any other lookup failure
+          # (network, rate limit, auth) fails the job instead of starting a
+          # multi-hour build by mistake.
+          if ERR=$(gh api "repos/$GH_REPO/releases/tags/$REL" --silent 2>&1); then
+            echo "::notice::$REL already exists; skipping build (dispatch with force to rebuild)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$ERR" | grep -q 'HTTP 404'; then
+            echo "$REL not found: building"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::could not check for release $REL: $ERR"
+            exit 1
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-24.04-riscv
+    timeout-minutes: 180
+    # Runs upstream build code: no write access, no persisted token.
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ needs.check.outputs.tag }}
+      sha: ${{ steps.src.outputs.sha }}
+    env:
+      # abseil >= 20260526.0 static_asserts std::atomic<uint8_t-enum> is lock free.
+      # GCC 13 (Ubuntu 24.04 default) does not inline sub-word atomics on riscv64,
+      # so the assert fails; GCC 14 does.
+      CC: gcc-14
+      CXX: g++-14
+    steps:
       # Tags live upstream and are not mirrored to this fork, so check out
       # google/sentencepiece directly.
       - name: Checkout
         uses: actions/checkout@v4
         with:
           repository: google/sentencepiece
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: ${{ needs.check.outputs.tag }}
           persist-credentials: false
 
       - name: Record source commit
         id: src
         env:
-          TAG: ${{ steps.tag.outputs.tag }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if [ ! -f python/build_bundled.sh ]; then
@@ -69,8 +131,20 @@ jobs:
         uses: astral-sh/setup-uv@v7
 
       # Same script upstream's setup.py falls back to; builds into python/build.
+      # build_bundled.sh passes `--parallel` the output of `nproc` (both the
+      # 0.2.2 and 0.2.3 layouts). The 2026-11-22 and 11-29 runs lost their
+      # runner ~66 min into this step with no log; cap the jobs to rule out
+      # memory pressure. A PATH shim covers both script layouts without
+      # editing upstream code.
       - name: Build C++ library
+        env:
+          BUILD_JOBS: '4'
         run: |
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/bin/sh\necho %s\n' "$BUILD_JOBS" > "$RUNNER_TEMP/shim/nproc"
+          chmod +x "$RUNNER_TEMP/shim/nproc"
+          export PATH="$RUNNER_TEMP/shim:$PATH"
+          [ "$(nproc)" = "$BUILD_JOBS" ] || { echo "::error::nproc shim not active"; exit 1; }
           cd python
           sh ./build_bundled.sh
 
@@ -106,7 +180,9 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-24.04-riscv
-    if: success()
+    # Not `inputs.publish != false`: on schedule runs inputs.publish is null,
+    # and null == false in Actions expressions, so that would never publish.
+    if: success() && (github.event_name != 'workflow_dispatch' || inputs.publish)
     permissions:
       contents: write
     env:
